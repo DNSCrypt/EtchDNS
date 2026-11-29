@@ -137,10 +137,11 @@ impl RateLimiter {
         };
 
         // Remove timestamps that are outside the window
-        let window_start = now - Duration::from_secs(self.window);
-        activity
-            .timestamps
-            .retain(|&timestamp| timestamp >= window_start);
+        if let Some(window_start) = now.checked_sub(Duration::from_secs(self.window)) {
+            activity
+                .timestamps
+                .retain(|&timestamp| timestamp >= window_start);
+        }
 
         // Check if the client has exceeded the rate limit
         if activity.timestamps.len() >= self.max_queries as usize {
@@ -207,18 +208,19 @@ impl RateLimiter {
     /// This method removes timestamps that are outside the window and
     /// removes clients that have no timestamps.
     fn cleanup(&self, state: &mut RateLimiterState, now: Instant) {
-        let window_start = now - Duration::from_secs(self.window);
         let mut clients_to_remove = Vec::new();
 
         // Remove timestamps that are outside the window
-        for (client_ip, activity) in state.clients.iter_mut() {
-            activity
-                .timestamps
-                .retain(|&timestamp| timestamp >= window_start);
+        if let Some(window_start) = now.checked_sub(Duration::from_secs(self.window)) {
+            for (client_ip, activity) in state.clients.iter_mut() {
+                activity
+                    .timestamps
+                    .retain(|&timestamp| timestamp >= window_start);
 
-            // Mark clients with no timestamps for removal
-            if activity.timestamps.is_empty() {
-                clients_to_remove.push(*client_ip);
+                // Mark clients with no timestamps for removal
+                if activity.timestamps.is_empty() {
+                    clients_to_remove.push(*client_ip);
+                }
             }
         }
 
@@ -250,18 +252,21 @@ impl RateLimiter {
         let state = self.state.lock().await;
 
         let now = Instant::now();
-        let window_start = now - Duration::from_secs(self.window);
+        let window_start = now.checked_sub(Duration::from_secs(self.window));
 
         let mut active_client_count = 0;
         let mut max_query_count = 0;
         let mut total_queries = 0;
 
         for activity in state.clients.values() {
-            let recent_queries = activity
-                .timestamps
-                .iter()
-                .filter(|&&timestamp| timestamp >= window_start)
-                .count();
+            let recent_queries = match window_start {
+                Some(window_start) => activity
+                    .timestamps
+                    .iter()
+                    .filter(|&&timestamp| timestamp >= window_start)
+                    .count(),
+                None => activity.timestamps.len(),
+            };
 
             if recent_queries > 0 {
                 active_client_count += 1;
@@ -308,5 +313,23 @@ mod tests {
         assert!(limiter.is_allowed("192.0.2.1".parse().unwrap()).await);
 
         assert_eq!(limiter.state.lock().await.last_cleanup, initial_cleanup);
+    }
+
+    #[tokio::test]
+    async fn huge_window_does_not_panic() {
+        let limiter = RateLimiter::new(u64::MAX, 2, 10);
+        let client: IpAddr = "192.0.2.1".parse().unwrap();
+
+        assert!(limiter.is_allowed(client).await);
+        assert!(limiter.is_allowed(client).await);
+        assert!(!limiter.is_allowed(client).await);
+
+        let stats = limiter.get_stats().await;
+        assert_eq!(stats.active_clients, 1);
+        assert_eq!(stats.total_recent_queries, 2);
+
+        let mut state = limiter.state.lock().await;
+        limiter.cleanup(&mut state, Instant::now());
+        assert_eq!(state.clients.len(), 1);
     }
 }

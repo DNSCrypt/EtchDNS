@@ -54,23 +54,37 @@ impl Resolver for DoHHandler {
             )
             .await
             .ok_or(DoHError::UpstreamIssue)?;
-        let cache = cache_policy(&packet, failure_freshness);
+        // A subnet derived from the client's address is not part of the HTTP request
+        let cache = cache_policy(
+            &packet,
+            failure_freshness,
+            !self.query_manager.is_ecs_enabled(),
+        );
         Ok(DnsResponse { packet, cache })
     }
 }
 
 /// Keeps HTTP caches from holding a response longer than its DNS records allow,
 /// as RFC 8484 requires.
-fn cache_policy(dns_data: &[u8], failure_freshness: Option<FailureFreshness>) -> CachePolicy {
+fn cache_policy(
+    dns_data: &[u8],
+    failure_freshness: Option<FailureFreshness>,
+    shared: bool,
+) -> CachePolicy {
     let (scope, max_age) =
         if crate::dns_parser::rcode(dns_data) == crate::dns_processor::DNS_RCODE_SERVFAIL {
-            failure_cache_ttl(dns_data, failure_freshness)
+            failure_cache_ttl(dns_data, failure_freshness, shared)
         } else {
             let cache_ttl = crate::dns_parser::extract_cache_ttl(dns_data)
                 .ok()
                 .flatten()
                 .unwrap_or(0);
-            (CacheScope::Public, cache_ttl)
+            let scope = if shared {
+                CacheScope::Public
+            } else {
+                CacheScope::Private
+            };
+            (scope, cache_ttl)
         };
     debug!("DoH response with cache TTL: {max_age} seconds");
     CachePolicy {
@@ -88,6 +102,7 @@ fn cache_policy(dns_data: &[u8], failure_freshness: Option<FailureFreshness>) ->
 fn failure_cache_ttl(
     dns_data: &[u8],
     failure_freshness: Option<FailureFreshness>,
+    shared: bool,
 ) -> (CacheScope, u32) {
     let Some(failure_freshness) = failure_freshness else {
         return (CacheScope::Private, 0);
@@ -100,7 +115,7 @@ fn failure_cache_ttl(
     if let Ok(Some(record_ttl)) = crate::dns_parser::extract_cache_ttl(dns_data) {
         cache_ttl = cache_ttl.min(record_ttl);
     }
-    let scope = if failure_freshness.shared {
+    let scope = if shared {
         CacheScope::Public
     } else {
         CacheScope::Private
@@ -167,7 +182,7 @@ mod tests {
     }
 
     fn cache_control(response: &[u8], failure_freshness: Option<FailureFreshness>) -> String {
-        cache_policy(response, failure_freshness).to_string()
+        cache_policy(response, failure_freshness, true).to_string()
     }
 
     #[test]
@@ -185,21 +200,26 @@ mod tests {
             ),
             "public, max-age=60"
         );
+
+        // An answer tailored to the client's IP via ECS must not be shared by HTTP caches
+        assert_eq!(
+            cache_policy(crate::dns_parser::EXAMPLE_COM_ANSWER, None, false).to_string(),
+            "private, max-age=60"
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_servfail_is_fresh_until_a_retry() {
-        let retry_in = |seconds, shared| {
+        let retry_in = |seconds| {
             Some(FailureFreshness {
                 retry_at: tokio::time::Instant::now() + Duration::from_secs(seconds),
-                shared,
             })
         };
         let response = servfail(crate::dns_parser::EXAMPLE_COM_QUERY);
         assert_eq!(cache_control(&response, None), "private, max-age=0");
 
         // Later requests don't start the delay again
-        let freshness = retry_in(30, true);
+        let freshness = retry_in(30);
         assert_eq!(cache_control(&response, freshness), "public, max-age=30");
         tokio::time::advance(Duration::from_millis(10500)).await;
         assert_eq!(cache_control(&response, freshness), "public, max-age=19");
@@ -210,11 +230,11 @@ mod tests {
         // A failure that depends on the client's address is private.
         let response = servfail(crate::dns_parser::NEGATIVE_RESPONSE_WITH_SOA_TTL_3600_MINIMUM_60);
         assert_eq!(
-            cache_control(&response, retry_in(300, true)),
+            cache_control(&response, retry_in(300)),
             "public, max-age=60"
         );
         assert_eq!(
-            cache_control(&response, retry_in(30, false)),
+            cache_policy(&response, retry_in(30), false).to_string(),
             "private, max-age=30"
         );
     }

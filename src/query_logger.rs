@@ -118,56 +118,6 @@ impl QueryLogger {
         let log_path = inner.log_file_path.as_ref().unwrap();
         let log_path_str = log_path.to_string_lossy();
 
-        // Manage rotation - first remove old files if we're at the limit
-        if inner.rotation_count > 0 {
-            // Look for existing rotated files
-            let log_dir = log_path.parent().unwrap_or_else(|| Path::new("."));
-            let log_name = log_path.file_name().unwrap_or_default().to_string_lossy();
-
-            let rotated_prefix = format!("{log_name}.");
-            if let Ok(entries) = fs::read_dir(log_dir) {
-                let mut rotated_files: Vec<PathBuf> = entries
-                    .filter_map(Result::ok)
-                    .filter(|entry| {
-                        let file_name = entry.file_name().to_string_lossy().to_string();
-                        file_name
-                            .strip_prefix(&rotated_prefix)
-                            .map(|suffix| {
-                                suffix.chars().all(|c| c.is_ascii_digit())
-                                    || suffix
-                                        .strip_suffix(".gz")
-                                        .is_some_and(|s| s.chars().all(|c| c.is_ascii_digit()))
-                            })
-                            .unwrap_or(false)
-                    })
-                    .map(|entry| entry.path())
-                    .collect();
-
-                // Sort by modification time, oldest first
-                rotated_files.sort_by(|a, b| {
-                    let a_modified = fs::metadata(a)
-                        .and_then(|m| m.modified())
-                        .unwrap_or(SystemTime::UNIX_EPOCH);
-                    let b_modified = fs::metadata(b)
-                        .and_then(|m| m.modified())
-                        .unwrap_or(SystemTime::UNIX_EPOCH);
-                    a_modified.cmp(&b_modified)
-                });
-
-                // Remove oldest files if we have more than rotation_count
-                while rotated_files.len() >= inner.rotation_count {
-                    if let Some(oldest) = rotated_files.first() {
-                        if let Err(e) = fs::remove_file(oldest) {
-                            error!("Failed to remove old log file {}: {}", oldest.display(), e);
-                        } else {
-                            debug!("Removed old log file: {}", oldest.display());
-                        }
-                        rotated_files.remove(0);
-                    }
-                }
-            }
-        }
-
         // Generate timestamp for the rotated log file
         let now = SystemTime::now();
         let timestamp = now
@@ -209,6 +159,58 @@ impl QueryLogger {
                 }
                 Err(e) => {
                     error!("Failed to run gzip: {e}");
+                }
+            }
+        }
+
+        // Remove old rotated files if we are over the limit
+        if inner.rotation_count > 0 {
+            let log_dir = match log_path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => Path::new("."),
+            };
+            let log_name = log_path.file_name().unwrap_or_default().to_string_lossy();
+
+            let rotated_prefix = format!("{log_name}.");
+            if let Ok(entries) = fs::read_dir(log_dir) {
+                let mut rotated_files: Vec<PathBuf> = entries
+                    .filter_map(Result::ok)
+                    .filter(|entry| {
+                        let file_name = entry.file_name().to_string_lossy().to_string();
+                        file_name
+                            .strip_prefix(&rotated_prefix)
+                            .map(|suffix| {
+                                suffix.chars().all(|c| c.is_ascii_digit())
+                                    || suffix
+                                        .strip_suffix(".gz")
+                                        .is_some_and(|s| s.chars().all(|c| c.is_ascii_digit()))
+                            })
+                            .unwrap_or(false)
+                    })
+                    .map(|entry| entry.path())
+                    .collect();
+
+                // Sort by modification time, oldest first
+                rotated_files.sort_by(|a, b| {
+                    let a_modified = fs::metadata(a)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(SystemTime::UNIX_EPOCH);
+                    let b_modified = fs::metadata(b)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(SystemTime::UNIX_EPOCH);
+                    a_modified.cmp(&b_modified)
+                });
+
+                // Remove oldest files if we have more than rotation_count
+                while rotated_files.len() > inner.rotation_count {
+                    if let Some(oldest) = rotated_files.first() {
+                        if let Err(e) = fs::remove_file(oldest) {
+                            error!("Failed to remove old log file {}: {}", oldest.display(), e);
+                        } else {
+                            debug!("Removed old log file: {}", oldest.display());
+                        }
+                        rotated_files.remove(0);
+                    }
                 }
             }
         }
@@ -424,5 +426,38 @@ mod tests {
                 .unwrap()
                 .contains("during.example")
         );
+    }
+
+    #[tokio::test]
+    async fn test_failed_rotation_keeps_existing_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queries.log");
+        let archive1 = dir.path().join("queries.log.1000");
+        let archive2 = dir.path().join("queries.log.2000");
+        fs::write(&archive1, "old1\n").unwrap();
+        fs::write(&archive2, "old2\n").unwrap();
+
+        let logger = QueryLogger::new(
+            Some(path.to_string_lossy().into_owned()),
+            false,
+            false,
+            false,
+            false,
+            1,
+            "never".to_string(),
+            2,
+            false,
+        );
+        let key = DNSKey::new("first.example".to_string(), 1, 1, false).unwrap();
+        logger.log_query(&key, "192.0.2.1:5353").await;
+
+        // Removing the active file makes the next rename fail while the directory stays writable
+        fs::remove_file(&path).unwrap();
+
+        let key = DNSKey::new("second.example".to_string(), 1, 1, false).unwrap();
+        logger.log_query(&key, "192.0.2.1:5353").await;
+
+        assert!(archive1.exists());
+        assert!(archive2.exists());
     }
 }

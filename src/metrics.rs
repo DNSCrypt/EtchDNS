@@ -228,74 +228,97 @@ fn format_metrics(
     }
 
     // Per-resolver metrics
+    let resolver_entries: Vec<(String, &crate::stats::ResolverStats)> = stats
+        .resolver_stats
+        .iter()
+        .map(|(addr, resolver_stats)| (addr.to_string().replace(':', "_"), resolver_stats))
+        .collect();
+
     output.push_str("# HELP etchdns_resolver_response_time_ms Average response time in milliseconds per resolver\n");
     output.push_str("# TYPE etchdns_resolver_response_time_ms gauge\n");
+    for (addr_str, resolver_stats) in &resolver_entries {
+        output.push_str(&format!(
+            "etchdns_resolver_response_time_ms{{resolver=\"{}\"}} {:.3}\n",
+            addr_str, resolver_stats.avg_response_time_ms
+        ));
+    }
 
     output.push_str(
         "# HELP etchdns_resolver_success_count Number of successful queries per resolver\n",
     );
     output.push_str("# TYPE etchdns_resolver_success_count counter\n");
+    for (addr_str, resolver_stats) in &resolver_entries {
+        output.push_str(&format!(
+            "etchdns_resolver_success_count{{resolver=\"{}\"}} {}\n",
+            addr_str, resolver_stats.success_count
+        ));
+    }
 
     output
         .push_str("# HELP etchdns_resolver_failure_count Number of failed queries per resolver\n");
     output.push_str("# TYPE etchdns_resolver_failure_count counter\n");
+    for (addr_str, resolver_stats) in &resolver_entries {
+        output.push_str(&format!(
+            "etchdns_resolver_failure_count{{resolver=\"{}\"}} {}\n",
+            addr_str, resolver_stats.failure_count
+        ));
+    }
 
     output.push_str(
         "# HELP etchdns_resolver_timeout_count Number of timed out queries per resolver\n",
     );
     output.push_str("# TYPE etchdns_resolver_timeout_count counter\n");
+    for (addr_str, resolver_stats) in &resolver_entries {
+        output.push_str(&format!(
+            "etchdns_resolver_timeout_count{{resolver=\"{}\"}} {}\n",
+            addr_str, resolver_stats.timeout_count
+        ));
+    }
 
     output.push_str(
         "# HELP etchdns_resolver_budget_expiration_count Number of queries still unanswered at the end of server_timeout per resolver\n",
     );
     output.push_str("# TYPE etchdns_resolver_budget_expiration_count counter\n");
+    for (addr_str, resolver_stats) in &resolver_entries {
+        output.push_str(&format!(
+            "etchdns_resolver_budget_expiration_count{{resolver=\"{}\"}} {}\n",
+            addr_str, resolver_stats.budget_expiration_count
+        ));
+    }
+
+    let resolver_error_ratios: Vec<(&str, f64)> = resolver_entries
+        .iter()
+        .filter_map(|(addr_str, resolver_stats)| {
+            let total_resolver_queries = resolver_stats.success_count
+                + resolver_stats.failure_count
+                + resolver_stats.timeout_count;
+            if total_resolver_queries > 0 {
+                let ratio = (resolver_stats.failure_count + resolver_stats.timeout_count) as f64
+                    / total_resolver_queries as f64;
+                Some((addr_str.as_str(), ratio))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !resolver_error_ratios.is_empty() {
+        output.push_str(
+            "# HELP etchdns_resolver_error_ratio Ratio of failed queries to total queries per resolver\n",
+        );
+        output.push_str("# TYPE etchdns_resolver_error_ratio gauge\n");
+        for (addr_str, ratio) in resolver_error_ratios {
+            output.push_str(&format!(
+                "etchdns_resolver_error_ratio{{resolver=\"{}\"}} {:.4}\n",
+                addr_str, ratio
+            ));
+        }
+    }
 
     output.push_str("# HELP etchdns_resolver_last_used_timestamp Last time the resolver was used (Unix timestamp)\n");
     output.push_str("# TYPE etchdns_resolver_last_used_timestamp gauge\n");
-
-    // Add metrics for each resolver
-    for (addr, stats) in &stats.resolver_stats {
-        let addr_str = addr.to_string().replace(':', "_");
-
-        output.push_str(&format!(
-            "etchdns_resolver_response_time_ms{{resolver=\"{}\"}} {:.3}\n",
-            addr_str, stats.avg_response_time_ms
-        ));
-
-        output.push_str(&format!(
-            "etchdns_resolver_success_count{{resolver=\"{}\"}} {}\n",
-            addr_str, stats.success_count
-        ));
-
-        output.push_str(&format!(
-            "etchdns_resolver_failure_count{{resolver=\"{}\"}} {}\n",
-            addr_str, stats.failure_count
-        ));
-
-        output.push_str(&format!(
-            "etchdns_resolver_timeout_count{{resolver=\"{}\"}} {}\n",
-            addr_str, stats.timeout_count
-        ));
-
-        output.push_str(&format!(
-            "etchdns_resolver_budget_expiration_count{{resolver=\"{}\"}} {}\n",
-            addr_str, stats.budget_expiration_count
-        ));
-
-        // Calculate resolver error ratio
-        let total_resolver_queries =
-            stats.success_count + stats.failure_count + stats.timeout_count;
-        if total_resolver_queries > 0 {
-            let resolver_error_ratio =
-                (stats.failure_count + stats.timeout_count) as f64 / total_resolver_queries as f64;
-            output.push_str(&format!(
-                "etchdns_resolver_error_ratio{{resolver=\"{}\"}} {:.4}\n",
-                addr_str, resolver_error_ratio
-            ));
-        }
-
-        // Format the last_used timestamp
-        let last_used_ts = time_format::from_system_time(stats.last_used).unwrap_or_default();
+    for (addr_str, resolver_stats) in &resolver_entries {
+        let last_used_ts =
+            time_format::from_system_time(resolver_stats.last_used).unwrap_or_default();
         output.push_str(&format!(
             "etchdns_resolver_last_used_timestamp{{resolver=\"{}\", time=\"{}\"}} {}\n",
             addr_str,
@@ -489,6 +512,44 @@ mod tests {
             "etchdns_resolver_budget_expiration_count{resolver=\"192.0.2.1_53\"} 1",
         ] {
             assert!(metrics.lines().any(|l| l == line), "{line}");
+        }
+    }
+
+    #[test]
+    fn test_per_resolver_metric_families_are_grouped_contiguously() {
+        let mut stats = GlobalStats::new();
+        stats.record_success(
+            "192.0.2.1:53".parse().unwrap(),
+            std::time::Duration::from_millis(5),
+        );
+        stats.record_success(
+            "192.0.2.2:53".parse().unwrap(),
+            std::time::Duration::from_millis(10),
+        );
+
+        let metrics = format_metrics(&stats, 0, 0, 0, None, None, None, None);
+
+        // In Prometheus text format, each metric family must appear in one contiguous block
+        let mut seen = std::collections::HashSet::new();
+        let mut current: Option<&str> = None;
+        for line in metrics.lines() {
+            let family = if let Some(rest) = line.strip_prefix("# HELP ") {
+                rest.split_whitespace().next().unwrap()
+            } else if let Some(rest) = line.strip_prefix("# TYPE ") {
+                rest.split_whitespace().next().unwrap()
+            } else if line.starts_with('#') || line.is_empty() {
+                continue;
+            } else {
+                line.split(['{', ' ']).next().unwrap()
+            };
+
+            if current != Some(family) {
+                assert!(
+                    seen.insert(family),
+                    "Metric family {family} is interleaved or repeated in:\n{metrics}"
+                );
+                current = Some(family);
+            }
         }
     }
 }

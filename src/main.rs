@@ -1,6 +1,5 @@
 #![allow(clippy::too_many_arguments)]
 
-use async_trait::async_trait;
 use clap::Parser;
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
@@ -881,13 +880,6 @@ fn spawn_in_slot(
     true
 }
 
-/// Trait for different types of clients
-#[async_trait]
-trait Client {
-    /// Process a DNS query
-    async fn process_query(&self);
-}
-
 struct UdpResponseSender {
     socket: Arc<UdpSocket>,
     #[cfg(target_os = "openbsd")]
@@ -969,6 +961,67 @@ impl UDPClient {
             query_manager,
         }
     }
+
+    async fn process_query(&self) {
+        // Process the DNS query
+        let client_addr = self.addr.to_string();
+
+        // Create a future for the DNS query processing
+        let query_future =
+            self.process_dns_query(&self.data, &client_addr, "UDP", &self.query_manager);
+
+        // Apply a timeout of twice the server_timeout to the query future
+        let server_timeout = self.query_manager.get_server_timeout();
+        let query_timeout_secs = server_timeout.saturating_mul(2);
+        let timeout_duration = std::time::Duration::from_secs(query_timeout_secs);
+        let response_opt = match tokio::time::timeout(timeout_duration, query_future).await {
+            Ok(response) => response,
+            Err(_) => {
+                debug!(
+                    "UDP query for client {} timed out after {} seconds",
+                    self.addr, query_timeout_secs
+                );
+                None
+            }
+        };
+
+        if let Some((mut response_data, _)) = response_opt {
+            // Check if the response exceeds the maximum UDP response size
+            if response_data.len() > self.max_udp_response_size {
+                debug!(
+                    "Response size ({} bytes) exceeds maximum UDP response size ({} bytes), truncating",
+                    response_data.len(),
+                    self.max_udp_response_size
+                );
+
+                // Truncate the response
+                match dns_parser::truncate_dns_packet(
+                    &response_data,
+                    Some(self.max_udp_response_size),
+                    false,
+                ) {
+                    Ok(truncated_data) => {
+                        debug!(
+                            "Truncated response from {} bytes to {} bytes",
+                            response_data.len(),
+                            truncated_data.len()
+                        );
+                        response_data = truncated_data;
+                    }
+                    Err(e) => {
+                        error!("Failed to truncate response: {e}");
+                        debug!("Error details: {e:?}");
+                        // Continue with the original response
+                    }
+                }
+            }
+
+            // Send the response back to the client
+            if let Err(e) = self.sender.send_to(&response_data, self.addr).await {
+                error!("Failed to send response to UDP client {}: {}", self.addr, e);
+            }
+        }
+    }
 }
 
 impl TCPClient {
@@ -985,6 +1038,75 @@ impl TCPClient {
             query_manager,
             stream,
         }
+    }
+
+    /// Processes a single query on the TCP connection.
+    ///
+    /// Returns false if writing the response failed or timed out, meaning the connection should be closed.
+    async fn process_query_on_connection(&self) -> bool {
+        // Process the DNS query
+        let client_addr = self.addr.to_string();
+
+        // Create a future for the DNS query processing
+        let query_future =
+            self.process_dns_query(&self.data, &client_addr, "TCP", &self.query_manager);
+
+        // Apply a timeout of twice the server_timeout to the query future
+        let server_timeout = self.query_manager.get_server_timeout();
+        let query_timeout_secs = server_timeout.saturating_mul(2);
+        let timeout_duration = std::time::Duration::from_secs(query_timeout_secs);
+        let response_opt = match tokio::time::timeout(timeout_duration, query_future).await {
+            Ok(response) => response,
+            Err(_) => {
+                debug!(
+                    "TCP query for client {} timed out after {} seconds",
+                    self.addr, query_timeout_secs
+                );
+                None
+            }
+        };
+
+        if let Some((response_data, _)) = response_opt {
+            // For TCP, we need to prepend the 2-byte length field
+            let response_len = response_data.len() as u16;
+            let mut tcp_response = Vec::with_capacity(response_data.len() + 2);
+            tcp_response.push((response_len >> 8) as u8);
+            tcp_response.push(response_len as u8);
+            tcp_response.extend_from_slice(&response_data);
+
+            // Send the response back to the client
+            let mut stream = self.stream.lock().await;
+            let write_timeout = Duration::from_secs(server_timeout);
+            match tokio::time::timeout(write_timeout, stream.write_all(&tcp_response)).await {
+                Ok(Ok(_)) => {
+                    debug!(
+                        "Sent {} bytes back to TCP client {}",
+                        response_data.len(),
+                        self.addr
+                    );
+                    debug!("Response successfully sent to client {}", self.addr);
+                }
+                Ok(Err(e)) if net::is_peer_gone(&e) => {
+                    debug!(
+                        "TCP client {} went away before getting its response: {e}",
+                        self.addr
+                    );
+                    return false;
+                }
+                Ok(Err(e)) => {
+                    error!("Failed to send response to TCP client {}: {}", self.addr, e);
+                    debug!("Error details: {e:?}");
+                    return false;
+                }
+                Err(_) => {
+                    debug!("TCP client {} stopped reading its responses", self.addr);
+                    // A partly sent response would garble every later one
+                    let _ = stream.shutdown().await;
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -1116,7 +1238,9 @@ async fn process_tcp_connection(
                                         );
 
                                         // Process the client query directly
-                                        client.process_query().await;
+                                        if !client.process_query_on_connection().await {
+                                            break;
+                                        }
                                         debug!("Completed processing task for TCP client {addr}");
                                     }
                                     Err(e) if net::is_peer_gone(&e) => {
@@ -1164,135 +1288,6 @@ async fn process_tcp_connection(
 // Implement the DnsQueryProcessor trait for both client types
 impl DnsQueryProcessor for TCPClient {}
 impl DnsQueryProcessor for UDPClient {}
-
-#[async_trait]
-impl Client for TCPClient {
-    async fn process_query(&self) {
-        // Process the DNS query
-        let client_addr = self.addr.to_string();
-
-        // Create a future for the DNS query processing
-        let query_future =
-            self.process_dns_query(&self.data, &client_addr, "TCP", &self.query_manager);
-
-        // Apply a timeout of twice the server_timeout to the query future
-        let server_timeout = self.query_manager.get_server_timeout();
-        let timeout_duration = std::time::Duration::from_secs(server_timeout * 2);
-        let response_opt = match tokio::time::timeout(timeout_duration, query_future).await {
-            Ok(response) => response,
-            Err(_) => {
-                debug!(
-                    "TCP query for client {} timed out after {} seconds",
-                    self.addr,
-                    server_timeout * 2
-                );
-                None
-            }
-        };
-
-        if let Some((response_data, _)) = response_opt {
-            // For TCP, we need to prepend the 2-byte length field
-            let response_len = response_data.len() as u16;
-            let mut tcp_response = Vec::with_capacity(response_data.len() + 2);
-            tcp_response.push((response_len >> 8) as u8);
-            tcp_response.push(response_len as u8);
-            tcp_response.extend_from_slice(&response_data);
-
-            // Send the response back to the client
-            let mut stream = self.stream.lock().await;
-            let write_timeout = Duration::from_secs(server_timeout);
-            match tokio::time::timeout(write_timeout, stream.write_all(&tcp_response)).await {
-                Ok(Ok(_)) => {
-                    debug!(
-                        "Sent {} bytes back to TCP client {}",
-                        response_data.len(),
-                        self.addr
-                    );
-                    debug!("Response successfully sent to client {}", self.addr);
-                }
-                Ok(Err(e)) if net::is_peer_gone(&e) => {
-                    debug!(
-                        "TCP client {} went away before getting its response: {e}",
-                        self.addr
-                    );
-                }
-                Ok(Err(e)) => {
-                    error!("Failed to send response to TCP client {}: {}", self.addr, e);
-                    debug!("Error details: {e:?}");
-                }
-                Err(_) => {
-                    debug!("TCP client {} stopped reading its responses", self.addr);
-                    // A partly sent response would garble every later one
-                    let _ = stream.shutdown().await;
-                }
-            }
-        }
-    }
-}
-
-#[async_trait]
-impl Client for UDPClient {
-    async fn process_query(&self) {
-        // Process the DNS query
-        let client_addr = self.addr.to_string();
-
-        // Create a future for the DNS query processing
-        let query_future =
-            self.process_dns_query(&self.data, &client_addr, "UDP", &self.query_manager);
-
-        // Apply a timeout of twice the server_timeout to the query future
-        let server_timeout = self.query_manager.get_server_timeout();
-        let timeout_duration = std::time::Duration::from_secs(server_timeout * 2);
-        let response_opt = match tokio::time::timeout(timeout_duration, query_future).await {
-            Ok(response) => response,
-            Err(_) => {
-                debug!(
-                    "UDP query for client {} timed out after {} seconds",
-                    self.addr,
-                    server_timeout * 2
-                );
-                None
-            }
-        };
-
-        if let Some((mut response_data, _)) = response_opt {
-            // Check if the response exceeds the maximum UDP response size
-            if response_data.len() > self.max_udp_response_size {
-                debug!(
-                    "Response size ({} bytes) exceeds maximum UDP response size ({} bytes), truncating",
-                    response_data.len(),
-                    self.max_udp_response_size
-                );
-
-                // Truncate the response
-                match dns_parser::truncate_dns_packet(
-                    &response_data,
-                    Some(self.max_udp_response_size),
-                    false,
-                ) {
-                    Ok(truncated_data) => {
-                        debug!(
-                            "Truncated response from {} bytes to {} bytes",
-                            response_data.len(),
-                            truncated_data.len()
-                        );
-                        response_data = truncated_data;
-                    }
-                    Err(e) => {
-                        error!("Failed to truncate response: {e}");
-                        debug!("Error details: {e:?}");
-                        // Continue with the original response
-                    }
-                }
-            }
-
-            // Send the response back to the client
-            if let Err(e) = self.sender.send_to(&response_data, self.addr).await {
-                error!("Failed to send response to UDP client {}: {}", self.addr, e);
-            }
-        }
-    }
-}
 
 #[tokio::main]
 async fn main() -> EtchDnsResult<()> {

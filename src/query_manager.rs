@@ -56,8 +56,6 @@ impl DnsResponse {
 pub struct FailureFreshness {
     /// No upstream server gets the query before then
     pub retry_at: tokio::time::Instant,
-    /// Whether every client that sends the same request gets this failure
-    pub shared: bool,
 }
 
 /// Manager for in-flight DNS queries
@@ -613,21 +611,13 @@ impl QueryManager {
     /// Creates a SERVFAIL for the query, that HTTP caches may keep until `retry_at`
     fn servfail(&self, query_data: &[u8], retry_at: Option<tokio::time::Instant>) -> DnsResponse {
         DnsResponse {
-            failure_freshness: retry_at.map(|retry_at| self.failure_freshness(retry_at)),
+            failure_freshness: retry_at.map(|retry_at| FailureFreshness { retry_at }),
             ..Self::synthesized_response(
                 query_data,
                 crate::dns_processor::DNS_RCODE_SERVFAIL,
                 self.authoritative_dns,
                 None,
             )
-        }
-    }
-
-    fn failure_freshness(&self, retry_at: tokio::time::Instant) -> FailureFreshness {
-        FailureFreshness {
-            retry_at,
-            // A subnet derived from the client's address is not part of the HTTP request
-            shared: !self.enable_ecs,
         }
     }
 
@@ -1303,7 +1293,7 @@ impl QueryManager {
                         && crate::dns_parser::rcode(&response.data)
                             == crate::dns_processor::DNS_RCODE_SERVFAIL
                     {
-                        response.failure_freshness = Some(self.failure_freshness(retry_at));
+                        response.failure_freshness = Some(FailureFreshness { retry_at });
                     }
                 }
                 History::Answered(upstream) => failure_cache.record_success(key, upstream),
@@ -1337,6 +1327,11 @@ impl QueryManager {
     /// Get whether spoof protection is enabled
     pub fn get_spoof_protection(&self) -> bool {
         self.spoof_protection
+    }
+
+    /// Get whether EDNS client subnet forwarding is enabled
+    pub fn is_ecs_enabled(&self) -> bool {
+        self.enable_ecs
     }
 }
 

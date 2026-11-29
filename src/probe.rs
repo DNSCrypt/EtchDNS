@@ -1,10 +1,7 @@
 use crate::dns_parser;
 use crate::errors::{DnsError, EtchDnsResult};
-use crate::stats::SharedStats;
-use log::{debug, error, info, warn};
 use rand::RngExt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::time;
@@ -18,114 +15,7 @@ fn wildcard_address(peer: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, 0)
 }
 
-/// Minimum interval between probe queries (in seconds)
-#[allow(dead_code)]
-const MIN_PROBE_INTERVAL_SECS: u64 = 60;
-
-/// Structure to manage periodic probing of upstream DNS servers
-#[allow(dead_code)]
-pub struct ServerProber {
-    /// List of upstream DNS servers to probe
-    upstream_servers: Vec<String>,
-
-    /// Statistics tracker
-    stats: Arc<SharedStats>,
-
-    /// Interval between probes (in seconds)
-    probe_interval: u64,
-
-    /// Timeout for probe queries (in seconds)
-    probe_timeout: u64,
-}
-
-#[allow(dead_code)]
-impl ServerProber {
-    /// Create a new ServerProber
-    ///
-    /// The probe_timeout defaults to server_timeout if not specified.
-    /// The probe_interval defaults to max(60 seconds, server_timeout) if not specified.
-    #[allow(dead_code)]
-    pub fn new(
-        upstream_servers: Vec<String>,
-        stats: Arc<SharedStats>,
-        server_timeout: u64,
-        probe_interval: Option<u64>,
-        probe_timeout: Option<u64>,
-    ) -> Self {
-        // Default probe timeout is the same as server_timeout
-        let default_probe_timeout = server_timeout;
-
-        // Default probe interval is max(60 seconds, server_timeout)
-        let default_probe_interval = std::cmp::max(MIN_PROBE_INTERVAL_SECS, server_timeout);
-
-        Self {
-            upstream_servers,
-            stats,
-            probe_interval: probe_interval.unwrap_or(default_probe_interval),
-            probe_timeout: probe_timeout.unwrap_or(default_probe_timeout),
-        }
-    }
-
-    /// Start the background probing task
-    pub fn start(self) {
-        tokio::spawn(async move {
-            info!(
-                "Starting server prober with interval of {} seconds",
-                self.probe_interval
-            );
-
-            // Create a ticker that fires at the specified interval
-            let mut interval = time::interval(Duration::from_secs(self.probe_interval));
-
-            loop {
-                // Wait for the next tick
-                interval.tick().await;
-
-                // Probe all servers
-                self.probe_all_servers().await;
-            }
-        });
-    }
-
-    /// Probe all upstream servers
-    async fn probe_all_servers(&self) {
-        debug!("Probing all upstream DNS servers");
-
-        for server in &self.upstream_servers {
-            // Parse the server address
-            match server.parse::<SocketAddr>() {
-                Ok(addr) => {
-                    // Probe the server
-                    match self.probe_server(addr).await {
-                        Ok(response_time) => {
-                            debug!("Probe to {addr} completed in {response_time:.2?}");
-
-                            // Record the success in stats
-                            self.stats.record_success(addr, response_time).await;
-                        }
-                        Err(e) => {
-                            warn!("Probe to {addr} failed: {e}");
-
-                            // Record the failure in stats
-                            self.stats.record_failure(addr).await;
-                        }
-                    }
-                }
-                Err(e) => {
-                    error!("Failed to parse server address {server}: {e}");
-                }
-            }
-        }
-    }
-
-    /// Probe a single server and return the response time
-    async fn probe_server(&self, server_addr: SocketAddr) -> EtchDnsResult<Duration> {
-        probe_server(server_addr, self.probe_timeout).await
-    }
-}
-
 /// Probe a single server and return the response time
-/// This is a public function that can be used outside of the ServerProber struct
 pub async fn probe_server(server_addr: SocketAddr, timeout_secs: u64) -> EtchDnsResult<Duration> {
     // Create a random DNS query
     let query = create_random_query();
@@ -218,7 +108,9 @@ fn create_random_query() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stats::SharedStats;
     use std::net::SocketAddr;
+    use std::sync::Arc;
     use std::time::Duration;
 
     #[test]
@@ -262,17 +154,10 @@ mod tests {
         // We'll use Google's public DNS server for testing
         let stats = Arc::new(SharedStats::new());
         let server_timeout = 5; // 5 seconds
-        let prober = ServerProber::new(
-            vec!["8.8.8.8:53".to_string()],
-            stats.clone(),
-            server_timeout,
-            None,
-            None,
-        );
 
         // Try to probe the server
         let addr = "8.8.8.8:53".parse::<SocketAddr>().unwrap();
-        match prober.probe_server(addr).await {
+        match probe_server(addr, server_timeout).await {
             Ok(response_time) => {
                 // If the probe succeeds, check that the response time is reasonable
                 assert!(response_time > Duration::from_micros(0));
