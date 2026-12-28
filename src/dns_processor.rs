@@ -310,6 +310,16 @@ fn adapt_to_client(response: &mut Vec<u8>, query: &[u8]) -> DnsResult<()> {
     dns_parser::set_tid(response, dns_parser::tid(query))?;
     dns_parser::copy_rd_cd(response, query)?;
     dns_parser::restore_qname_case(response, query)?;
+    // Old clients don't know about OPT records.
+    // If other records come next, leave it there, since moving them could break compressed names.
+    if matches!(dns_parser::extract_edns_version(query), Ok(None))
+        && let Some((start, end)) = dns_parser::find_opt_record(response)?
+        && end == response.len()
+    {
+        let arcount = dns_parser::arcount(response) - 1;
+        response.truncate(start);
+        dns_parser::set_arcount(response, arcount)?;
+    }
     if !matches!(dns_parser::extract_edns_client_subnet(query), Ok(Some(_))) {
         dns_parser::remove_edns_option(response, dns_parser::EDNS_OPTION_CLIENT_SUBNET)?;
     }
