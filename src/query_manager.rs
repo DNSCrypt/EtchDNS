@@ -426,10 +426,11 @@ impl QueryManager {
             let _ = query_logger.log_query(&key, client_addr).await;
         }
 
+        // IPv4 clients can look like ::ffff:192.0.2.1
         let client_ip = match client_addr.parse::<std::net::SocketAddr>() {
-            Ok(addr) => addr.ip().to_string(),
+            Ok(addr) => addr.ip().to_canonical().to_string(),
             Err(_) => match client_addr.parse::<std::net::IpAddr>() {
-                Ok(ip) => ip.to_string(),
+                Ok(ip) => ip.to_canonical().to_string(),
                 Err(_) => {
                     warn!("Unable to parse client address: {client_addr}, using 'unknown'");
                     "unknown".to_string()
