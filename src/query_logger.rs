@@ -120,10 +120,17 @@ impl QueryLogger {
 
         // Generate timestamp for the rotated log file
         let now = SystemTime::now();
-        let timestamp = now
+        let mut timestamp = now
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::from_secs(0))
             .as_secs();
+
+        // Don't overwrite a log that was rotated during the same second
+        while Path::new(&format!("{log_path_str}.{timestamp}")).exists()
+            || Path::new(&format!("{log_path_str}.{timestamp}.gz")).exists()
+        {
+            timestamp += 1;
+        }
 
         // Create the new filename with timestamp
         let new_filename = format!("{log_path_str}.{timestamp}");
