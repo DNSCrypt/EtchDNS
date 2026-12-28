@@ -612,6 +612,34 @@ mod tests {
     }
 
     #[test]
+    fn test_clients_only_get_the_edns_data_they_asked_for() {
+        let with_subnet = |packet: &[u8], ip: &str| {
+            let mut packet = packet.to_vec();
+            dns_parser::add_edns_client_subnet(&mut packet, ip, 24, 56, 1232).unwrap();
+            packet
+        };
+        let adapt = |mut response: Vec<u8>, query: &[u8]| {
+            adapt_to_client(&mut response, query).unwrap();
+            response
+        };
+        let (no_edns, answer) = (
+            dns_parser::EXAMPLE_COM_QUERY,
+            dns_parser::EXAMPLE_COM_ANSWER,
+        );
+        let response = with_subnet(answer, "192.0.2.1");
+        let (mut no_subnet, mut without_subnet) = (no_edns.to_vec(), answer.to_vec());
+        dns_parser::add_edns_section(&mut no_subnet, 1232).unwrap();
+        dns_parser::add_edns_section(&mut without_subnet, 1232).unwrap();
+
+        assert_eq!(adapt(response.clone(), no_edns), answer);
+        assert_eq!(adapt(response.clone(), &no_subnet), without_subnet);
+        let same_subnet = with_subnet(no_edns, "192.0.2.1");
+        assert_eq!(adapt(response.clone(), &same_subnet), response);
+        let other_subnet = with_subnet(no_edns, "203.0.113.9");
+        assert_eq!(adapt(response, &other_subnet), without_subnet);
+    }
+
+    #[test]
     fn test_synthetic_responses_only_keep_the_question() {
         // RD, CD, AD and TC, mixed case, DO, a cookie and a client subnet
         let mut query = create_test_query_with_edns_version(0);
