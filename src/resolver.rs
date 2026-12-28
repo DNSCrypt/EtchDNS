@@ -1151,6 +1151,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_unreachable_server_is_parked() {
+        let upstream: SocketAddr = "[fe80::1%1]:53".parse().unwrap();
+        let sent =
+            std::net::UdpSocket::bind("[::]:0").and_then(|socket| socket.send_to(b"x", upstream));
+        if !sent.is_err_and(|e| e.kind() == std::io::ErrorKind::NetworkUnreachable) {
+            eprintln!("skipped: could not reproduce NetworkUnreachable");
+            return;
+        }
+        let stats = Arc::new(SharedStats::new());
+
+        for _ in 0..PARK_AFTER_FAILURES {
+            let (response, _) = run(&client(2, &stats), None, upstream).await;
+            assert!(matches!(response, Err(AttemptError::Local(_))));
+        }
+
+        assert!(stats.get_stats().await.is_parked(&upstream));
+    }
+
+    #[tokio::test]
     async fn test_attempt_stopped_before_sending_is_not_a_miss() {
         let upstream = "192.0.2.1:53".parse().unwrap();
         let stats = SharedStats::new();
