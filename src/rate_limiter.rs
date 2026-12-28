@@ -99,8 +99,8 @@ impl RateLimiter {
 
         // First update the access order
         if state.clients.contains_key(&client_ip) {
-            // Update client's position in access order (for LRU)
-            if let Some(pos) = state.access_order.iter().position(|ip| ip == &client_ip) {
+            // Update client's position in access order (for LRU), starting with the most recent ones
+            if let Some(pos) = state.access_order.iter().rposition(|ip| ip == &client_ip) {
                 state.access_order.remove(pos);
             }
         }
@@ -170,8 +170,8 @@ impl RateLimiter {
             return;
         }
 
-        // First attempt: Find low-activity clients from the least recently used third
-        let lru_subset_size = (state.access_order.len() / 3).max(1);
+        // First attempt: Find low-activity clients, but only check a few to stay fast during a flood
+        let lru_subset_size = (state.access_order.len() / 3).clamp(1, 16);
         let lru_candidates: Vec<IpAddr> = state
             .access_order
             .iter()
@@ -208,38 +208,28 @@ impl RateLimiter {
     /// This method removes timestamps that are outside the window and
     /// removes clients that have no timestamps.
     fn cleanup(&self, state: &mut RateLimiterState, now: Instant) {
-        let mut clients_to_remove = Vec::new();
+        let tracked = state.clients.len();
 
-        // Remove timestamps that are outside the window
+        // Remove timestamps that are outside the window, and clients with no timestamps
         if let Some(window_start) = now.checked_sub(Duration::from_secs(self.window)) {
-            for (client_ip, activity) in state.clients.iter_mut() {
+            state.clients.retain(|_, activity| {
                 activity
                     .timestamps
                     .retain(|&timestamp| timestamp >= window_start);
-
-                // Mark clients with no timestamps for removal
-                if activity.timestamps.is_empty() {
-                    clients_to_remove.push(*client_ip);
-                }
-            }
+                !activity.timestamps.is_empty()
+            });
         }
-
-        // Remove clients with no timestamps
-        for client_ip in &clients_to_remove {
-            state.clients.remove(client_ip);
-
-            // Remove from access order
-            if let Some(pos) = state.access_order.iter().position(|ip| ip == client_ip) {
-                state.access_order.remove(pos);
-            }
+        let removed = tracked - state.clients.len();
+        if removed > 0 {
+            let clients = &state.clients;
+            state.access_order.retain(|ip| clients.contains_key(ip));
         }
 
         // Update the last cleanup time
         state.last_cleanup = now;
 
         log::debug!(
-            "Rate limiter cleanup completed: removed {} inactive clients, tracking {} clients",
-            clients_to_remove.len(),
+            "Rate limiter cleanup completed: removed {removed} inactive clients, tracking {} clients",
             state.clients.len()
         );
     }
