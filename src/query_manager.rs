@@ -758,8 +758,12 @@ impl QueryManager {
                     _ => History::Unchanged,
                 };
 
-                if rcode == crate::dns_processor::DNS_RCODE_SERVFAIL
-                    && let Some(stale_response) = self.serve_stale(key, "SERVFAIL response")
+                // Old data is better than an error
+                if !matches!(
+                    rcode,
+                    crate::dns_processor::DNS_RCODE_NOERROR
+                        | crate::dns_processor::DNS_RCODE_NXDOMAIN
+                ) && let Some(stale_response) = self.serve_stale(key, "error response")
                 {
                     return Completion {
                         response: stale_response,
