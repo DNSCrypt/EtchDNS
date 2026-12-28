@@ -2339,6 +2339,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_stale_answer_instead_of_an_error() {
+        use crate::dns_parser::{ancount, rcode};
+        use crate::dns_processor::{
+            DNS_RCODE_NXDOMAIN, DNS_RCODE_REFUSED, create_badvers_response, create_dns_response,
+        };
+
+        let refused = create_dns_response(EXAMPLE_COM_QUERY, DNS_RCODE_REFUSED, None);
+        let badvers = create_badvers_response(EXAMPLE_COM_QUERY);
+        let nxdomain = create_dns_response(EXAMPLE_COM_QUERY, DNS_RCODE_NXDOMAIN, None);
+        for (upstream_response, expected, still_expired) in [
+            (refused, (0, 1), true),
+            (badvers, (0, 1), true),
+            (nxdomain, (DNS_RCODE_NXDOMAIN, 0), false),
+        ] {
+            let (query_manager, cache, _) = manager_with_expired_entry(false);
+            let resolver =
+                move |request: AttemptRequest| outcome(&request, Ok(upstream_response.clone()));
+
+            let response = ask(&query_manager, EXAMPLE_COM_QUERY, resolver).await.data;
+
+            assert_eq!((rcode(&response), ancount(&response)), expected);
+            let cached = cache.get(&example_key()).unwrap();
+            assert_eq!(cached.is_expired(), still_expired);
+        }
+    }
+
+    #[tokio::test]
     async fn test_replaced_task_publishes_nothing() {
         let mut query_manager = QueryManager::for_tests(5, 512, true);
         let cache = create_dns_cache(10);
