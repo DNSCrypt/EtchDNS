@@ -56,6 +56,7 @@ pub const DNS_CLASS_ANY: u16 = 255;
 
 // DNSSEC related constants
 pub const DNS_FLAG_DO: u16 = 0x8000; // DNSSEC OK flag in OPT record
+const OPT_RECORD_MIN_SIZE: usize = 11; // Size of an OPT record without options
 
 // EDNS option codes
 pub const EDNS_OPTION_CLIENT_SUBNET: u16 = 8; // Client Subnet (RFC 7871)
@@ -2091,6 +2092,16 @@ pub fn truncate_dns_packet(
     set_ancount(&mut truncated_data, 0)?;
     set_nscount(&mut truncated_data, 0)?;
     set_arcount(&mut truncated_data, 0)?;
+
+    // EDNS clients expect an OPT record, even without an answer
+    if is_response(packet)
+        && let Ok(Some((start, _))) = find_opt_record(packet)
+        && max_size.is_none_or(|size| offset + OPT_RECORD_MIN_SIZE <= size)
+    {
+        truncated_data.extend_from_slice(&packet[start..start + OPT_RECORD_MIN_SIZE - 2]);
+        truncated_data.extend_from_slice(&[0, 0]); // No options
+        set_arcount(&mut truncated_data, 1)?;
+    }
 
     Ok(truncated_data)
 }
