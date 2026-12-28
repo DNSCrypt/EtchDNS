@@ -667,10 +667,6 @@ pub fn extract_min_ttl(packet: &[u8]) -> DnsResult<Option<u32>> {
 /// RFC 2308 limits negative responses to the smaller of the authority SOA record TTL and its MINIMUM field.
 pub fn extract_cache_ttl(packet: &[u8]) -> DnsResult<Option<u32>> {
     let min_ttl = extract_min_ttl(packet)?;
-    if ancount(packet) != 0 {
-        return Ok(min_ttl);
-    }
-
     let negative_ttl = extract_negative_ttl(packet)?;
     Ok(match (min_ttl, negative_ttl) {
         (Some(min_ttl), Some(negative_ttl)) => Some(min_ttl.min(negative_ttl)),
@@ -698,7 +694,18 @@ fn extract_negative_ttl(packet: &[u8]) -> DnsResult<Option<u32>> {
     if packet_len.saturating_sub(offset) < 4 {
         return Err(DnsError::PacketTooShort { offset });
     }
+    let qtype = BigEndian::read_u16(&packet[offset..offset + 2]);
     offset += 4;
+
+    // A CNAME record alone is not an answer for another type
+    let mut has_answer = false;
+    offset = traverse_rrs(packet, offset, ancount(packet) as usize, |rr_offset| {
+        has_answer |= BigEndian::read_u16(&packet[rr_offset..rr_offset + 2]) == qtype;
+        Ok(())
+    })?;
+    if has_answer {
+        return Ok(None);
+    }
 
     let mut negative_ttl = None;
     traverse_rrs(packet, offset, nscount(packet) as usize, |rr_offset| {
@@ -735,28 +742,12 @@ fn extract_negative_ttl(packet: &[u8]) -> DnsResult<Option<u32>> {
 
 /// Caps a negative response's SOA TTL so it ages with the cached answer.
 pub fn cap_negative_response_ttl(packet: &mut [u8], ttl: u32) -> DnsResult<()> {
-    let packet_len = packet.len();
-    if packet_len <= DNS_OFFSET_QUESTION {
-        return Err(DnsError::PacketTooShort { offset: 0 });
-    }
-    if packet_len > DNS_MAX_PACKET_SIZE {
-        return Err(DnsError::PacketTooLarge {
-            size: packet_len,
-            max_size: DNS_MAX_PACKET_SIZE,
-        });
-    }
-    if qdcount(packet) == 0 {
-        return Err(DnsError::InvalidPacket("No question".to_string()));
-    }
-    if ancount(packet) != 0 {
+    if extract_negative_ttl(packet)?.is_none() {
         return Ok(());
     }
 
-    let mut offset = skip_name(packet, DNS_OFFSET_QUESTION)?;
-    if packet_len.saturating_sub(offset) < 4 {
-        return Err(DnsError::PacketTooShort { offset });
-    }
-    offset += 4;
+    let mut offset = skip_name(packet, DNS_OFFSET_QUESTION)? + 4;
+    offset = traverse_rrs(packet, offset, ancount(packet) as usize, |_| Ok(()))?;
 
     traverse_rrs_mut(
         packet,
