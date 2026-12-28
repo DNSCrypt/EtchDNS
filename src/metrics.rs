@@ -496,6 +496,34 @@ mod tests {
         assert!(START_TIME.get().is_some());
     }
 
+    #[tokio::test]
+    async fn test_metrics_have_a_content_type() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(start_metrics_server(
+            listener,
+            "/metrics".to_string(),
+            Arc::new(SharedStats::new()),
+            1,
+            None,
+            None,
+            None,
+            None,
+        ));
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+
+        assert!(response.contains("content-type: text/plain; version=0.0.4; charset=utf-8\r\n"));
+    }
+
     #[test]
     fn test_failure_metrics_are_exported() {
         let mut stats = GlobalStats::new();
