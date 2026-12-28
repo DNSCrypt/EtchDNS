@@ -876,6 +876,13 @@ impl QueryManager {
     ) -> Result<Vec<u8>, AttemptError> {
         let rejected = |e: DnsError| AttemptError::Rejected(e.to_string());
         crate::dns_parser::validate_dns_response(&response_data).map_err(rejected)?;
+        // Errors such as BADVERS look like a success if we only check the header
+        if let Some((start, _)) =
+            crate::dns_parser::find_opt_record(&response_data).map_err(rejected)?
+            && response_data[start + 5] != 0
+        {
+            return Err(AttemptError::Rejected("Extended RCODE".to_string()));
+        }
         // The upstream server's cookie must not be cached or passed on
         crate::dns_parser::remove_edns_option(
             &mut response_data,

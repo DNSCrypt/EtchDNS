@@ -2936,6 +2936,25 @@ pub fn remove_edns_option(packet: &mut Vec<u8>, option_code: u16) -> DnsResult<(
     Ok(())
 }
 
+/// Returns where the OPT record starts and ends.
+pub fn find_opt_record(packet: &[u8]) -> DnsResult<Option<(usize, usize)>> {
+    let mut offset = skip_name(packet, DNS_OFFSET_QUESTION)? + 4;
+    offset = traverse_rrs(
+        packet,
+        offset,
+        ancount(packet) as usize + nscount(packet) as usize,
+        |_| Ok(()),
+    )?;
+    for _ in 0..arcount(packet) {
+        let record = record_at(packet, offset)?;
+        if record.rr_type == DNS_TYPE_OPT {
+            return Ok(Some((offset, record.end)));
+        }
+        offset = record.end;
+    }
+    Ok(None)
+}
+
 /// Appends a cookie to a packet that ends with an OPT record without options.
 #[cfg(test)]
 pub(crate) fn add_cookie(packet: &mut Vec<u8>, cookie: &[u8]) {
