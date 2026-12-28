@@ -719,12 +719,24 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// Keeps the TCP port without listening, so connections are refused
+    async fn bind_upstream_without_tcp() -> (UdpSocket, tokio::net::TcpSocket, SocketAddr) {
+        loop {
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = udp.local_addr().unwrap();
+            let tcp = tokio::net::TcpSocket::new_v4().unwrap();
+            match tcp.bind(addr) {
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue, // Try another port
+                result => result.unwrap(),
+            }
+            return (udp, tcp, addr);
+        }
+    }
+
     /// Like a real DNS server, the upstream listens for UDP and TCP on the same port
     async fn bind_upstream() -> (UdpSocket, tokio::net::TcpListener, SocketAddr) {
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = udp.local_addr().unwrap();
-        let tcp = tokio::net::TcpListener::bind(addr).await.unwrap();
-        (udp, tcp, addr)
+        let (udp, tcp, addr) = bind_upstream_without_tcp().await;
+        (udp, tcp.listen(16).unwrap(), addr)
     }
 
     /// Answers the UDP queries with these flags and this transaction ID change, except the first `ignored` ones
@@ -924,8 +936,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_truncated_answer_is_kept_when_tcp_fails() {
-        let (udp, tcp, upstream) = bind_upstream().await;
-        drop(tcp);
+        let (udp, _tcp, upstream) = bind_upstream_without_tcp().await;
         tokio::spawn(answer_over_udp(udp, 0x8380, 0, 0));
         let stats = Arc::new(SharedStats::new());
 
@@ -1123,8 +1134,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_refused_tcp_after_wrong_transaction_id_is_not_a_failure() {
-        let (udp, tcp, upstream) = bind_upstream().await;
-        drop(tcp);
+        let (udp, _tcp, upstream) = bind_upstream_without_tcp().await;
         tokio::spawn(answer_over_udp(udp, 0x8180, 1, 0));
         let stats = Arc::new(SharedStats::new());
 
