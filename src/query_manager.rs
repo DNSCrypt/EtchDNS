@@ -150,6 +150,8 @@ struct QueryTask {
     response_sender: broadcast::Sender<DnsResponse>,
     /// The query, to answer the clients if we abort the task
     query_data: Vec<u8>,
+    /// How far the task went
+    progress: Arc<AttemptProgress>,
 }
 
 /// In-flight query information
@@ -685,15 +687,17 @@ impl QueryManager {
         // Create a broadcast channel for communicating responses
         let (response_sender, receiver) = broadcast::channel(MAX_RECEIVERS);
         let response_sender_clone = response_sender.clone();
+        let progress = Arc::new(AttemptProgress::default());
 
         // Clone necessery values for the task
         let self_clone = self.clone();
         let task_query_data = query_data.clone();
+        let task_progress = progress.clone();
 
         // Create the task
         let task_handle = tokio::spawn(async move {
             let completion = self_clone
-                .resolve(&key, task_query_data, &candidates, &resolver)
+                .resolve(&key, task_query_data, &candidates, &resolver, task_progress)
                 .await;
             self_clone
                 .finish_query(&key, &response_sender_clone, completion)
@@ -705,6 +709,7 @@ impl QueryManager {
             task_handle,
             response_sender,
             query_data,
+            progress,
         };
 
         (task, receiver)
@@ -717,6 +722,7 @@ impl QueryManager {
         query_data: Vec<u8>,
         candidates: &[SocketAddr],
         resolver: &impl Fn(AttemptRequest) -> BoxFuture<'static, AttemptOutcome>,
+        progress: Arc<AttemptProgress>,
     ) -> Completion {
         let Some((outcome, progress)) = self
             .run_attempt(
@@ -724,6 +730,7 @@ impl QueryManager {
                 query_data.clone(),
                 key.client_subnet.clone(),
                 resolver,
+                progress,
             )
             .await
         else {
@@ -816,6 +823,7 @@ impl QueryManager {
         query: Vec<u8>,
         effective_ecs: Option<EdnsClientSubnet>,
         resolver: &impl Fn(AttemptRequest) -> BoxFuture<'static, AttemptOutcome>,
+        progress: Arc<AttemptProgress>,
     ) -> Option<(AttemptOutcome, AttemptFlags)> {
         let stats = self.stats.as_deref();
         let upstream = crate::load_balancer::select_upstream_server(
@@ -826,7 +834,6 @@ impl QueryManager {
         .await?;
         log::debug!("Selected upstream server: {upstream}");
 
-        let progress = Arc::new(AttemptProgress::default());
         let now = tokio::time::Instant::now();
         let deadline = now
             .checked_add(std::time::Duration::from_secs(self.server_timeout))
@@ -991,6 +998,15 @@ impl QueryManager {
     /// Stops a query to make room for a new one, and answers the clients waiting for it
     fn abort_query(&self, key: &DNSKey, task: QueryTask) {
         task.task_handle.abort();
+
+        // On a busy server, queries are aborted before they time out.
+        // They have to count, or we would never notice that a server is down.
+        if let Some(stats) = self.stats.clone() {
+            tokio::spawn(async move {
+                let _ = task.task_handle.await; // It may not have stopped yet
+                task.progress.record_unanswered(&stats).await;
+            });
+        }
 
         let response = self
             .serve_stale(key, "too many in-flight queries")
@@ -2290,6 +2306,7 @@ mod tests {
                 task_handle: replacement_task,
                 response_sender: replacement_sender.clone(),
                 query_data: EXAMPLE_COM_QUERY.to_vec(),
+                progress: Arc::default(),
             };
             in_flight_queries.insert(key.clone(), InflightQuery { task, slab_id });
         }

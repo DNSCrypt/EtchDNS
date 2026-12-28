@@ -97,6 +97,8 @@ pub struct AttemptFlags {
 
 #[derive(Default)]
 struct ProgressState {
+    /// The server, until the attempt is over
+    upstream: Option<SocketAddr>,
     flags: AttemptFlags,
     reply: Option<KeptReply>,
 }
@@ -149,6 +151,19 @@ impl AttemptProgress {
         self.state.lock().flags.early_miss_recorded = true;
     }
 
+    /// Counts a miss if we sent the query but got no reply
+    pub async fn record_unanswered(&self, stats: &SharedStats) {
+        let silent_upstream = {
+            let state = self.state.lock();
+            state.upstream.filter(|_| {
+                state.flags.sent && !state.flags.spoof_fallback && state.reply.is_none()
+            })
+        };
+        if let Some(upstream) = silent_upstream {
+            self.record_early_miss(stats, upstream).await;
+        }
+    }
+
     /// Tells the stats that the server sent the kept reply, once
     async fn account_reply(&self, stats: &SharedStats, upstream: SocketAddr) {
         let response_time = match &self.state.lock().reply {
@@ -169,29 +184,28 @@ impl AttemptProgress {
         stats: Option<&SharedStats>,
         attempt: impl Future<Output = AttemptOutcome>,
     ) -> AttemptOutcome {
-        match tokio::time::timeout_at(deadline, attempt).await {
+        self.state.lock().upstream = Some(upstream);
+        let outcome = match tokio::time::timeout_at(deadline, attempt).await {
             Ok(outcome) => outcome,
             Err(_) => {
                 debug!("The DNS query to {upstream} ran out of time");
                 self.expire(upstream, stats).await
             }
-        }
+        };
+        self.state.lock().upstream = None;
+        outcome
     }
 
     /// Finishes an attempt stopped at its deadline, with its kept reply if there is one.
     ///
     /// The stats get what the attempt had no time to record.
     async fn expire(&self, upstream: SocketAddr, stats: Option<&SharedStats>) -> AttemptOutcome {
-        let flags = self.flags();
-        let has_reply = self.state.lock().reply.is_some();
         if let Some(stats) = stats {
-            if flags.sent {
+            if self.flags().sent {
                 stats.record_budget_expiration(upstream).await;
             }
             self.account_reply(stats, upstream).await;
-            if flags.sent && !has_reply && !flags.spoof_fallback {
-                self.record_early_miss(stats, upstream).await;
-            }
+            self.record_unanswered(stats).await;
         }
         let result = match self.state.lock().reply.take() {
             Some(reply) => Ok(reply.packet),
