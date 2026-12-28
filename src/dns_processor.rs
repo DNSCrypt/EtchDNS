@@ -320,7 +320,8 @@ fn adapt_to_client(response: &mut Vec<u8>, query: &[u8]) -> DnsResult<()> {
         response.truncate(start);
         dns_parser::set_arcount(response, arcount)?;
     }
-    if !matches!(dns_parser::extract_edns_client_subnet(query), Ok(Some(_))) {
+    // Clients ignore responses for a subnet that they didn't ask for
+    if !dns_parser::edns_client_subnet_matches(query, response).unwrap_or(false) {
         dns_parser::remove_edns_option(response, dns_parser::EDNS_OPTION_CLIENT_SUBNET)?;
     }
     Ok(())
