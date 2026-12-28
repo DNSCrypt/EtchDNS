@@ -79,7 +79,14 @@ impl DNSKey {
     }
 
     /// Replaces the ECS part of this key with the subnet sent upstream.
+    ///
+    /// A client can use its own ECS option to share less of its address, or nothing at all.
     pub fn set_client_subnet(&mut self, client_ip: &str, prefix_v4: u8, prefix_v6: u8) {
+        let limit = self
+            .client_subnet
+            .as_ref()
+            .map_or(u8::MAX, |subnet| subnet.source_prefix_length);
+        let (prefix_v4, prefix_v6) = (prefix_v4.min(limit), prefix_v6.min(limit));
         self.client_subnet = client_ip
             .parse::<std::net::IpAddr>()
             .ok()
