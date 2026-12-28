@@ -249,23 +249,11 @@ struct Config {
     /// Path to a WebAssembly file containing hook implementations
     /// If set, the hooks will be loaded from this file
     #[serde(default)]
-    #[cfg(feature = "hooks")]
-    hooks_wasm_file: Option<String>,
-
-    /// This field is a placeholder when hooks feature is disabled
-    #[serde(default, skip)]
-    #[cfg(not(feature = "hooks"))]
     hooks_wasm_file: Option<String>,
 
     /// Enable WASI support for WebAssembly hooks
     /// If true, the WebAssembly module will have access to WASI system calls
     #[serde(default)]
-    #[cfg(feature = "hooks")]
-    hooks_wasm_wasi: bool,
-
-    /// This field is a placeholder when hooks feature is disabled
-    #[serde(default, skip)]
-    #[cfg(not(feature = "hooks"))]
     hooks_wasm_wasi: bool,
 
     /// Path to a file to log DNS queries to
