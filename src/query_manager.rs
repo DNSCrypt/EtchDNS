@@ -2284,6 +2284,49 @@ mod tests {
         DNSKey::from_packet(EXAMPLE_COM_QUERY).unwrap()
     }
 
+    /// Starts a query that never gets an answer
+    async fn start_unanswered_query(
+        query_manager: &QueryManager,
+        name: &[u8; 7],
+    ) -> broadcast::Receiver<DnsResponse> {
+        let mut query = EXAMPLE_COM_QUERY.to_vec();
+        query[13..20].copy_from_slice(name);
+        let resolver = fake_resolver(|_| Box::pin(std::future::pending()) as Answer);
+        let receiver = query_manager
+            .submit_query_with_client(
+                DNSKey::from_packet(&query).unwrap(),
+                query,
+                resolver,
+                "192.0.2.1:5353",
+            )
+            .await
+            .unwrap();
+        let_tasks_run().await;
+        receiver
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_too_many_queries_during_an_outage() {
+        let (mut query_manager, _, _) = manager_with_expired_entry(false);
+        query_manager.max_inflight_queries = 1;
+
+        let mut in_cache = start_unanswered_query(&query_manager, b"example").await;
+        let mut not_in_cache = start_unanswered_query(&query_manager, b"query-2").await;
+        let _receiver = start_unanswered_query(&query_manager, b"query-3").await;
+        assert!(!query_manager.all_resolvers_failing().await);
+        let _receiver = start_unanswered_query(&query_manager, b"query-4").await;
+
+        let stale = in_cache.try_recv().unwrap().data;
+        assert_eq!(
+            crate::dns_parser::extract_min_ttl(&stale).unwrap(),
+            Some(query_manager.serve_stale_ttl)
+        );
+        let servfail = not_in_cache.try_recv().unwrap().data;
+        assert_eq!(crate::dns_parser::rcode(&servfail), SERVFAIL);
+        assert_eq!(&servfail[13..20], b"query-2");
+        assert!(query_manager.all_resolvers_failing().await);
+    }
+
     #[tokio::test]
     async fn test_replaced_task_publishes_nothing() {
         let mut query_manager = QueryManager::for_tests(5, 512, true);
