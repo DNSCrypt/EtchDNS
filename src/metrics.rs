@@ -2,6 +2,7 @@ use crate::connection_slots::ClientSlots;
 use crate::stats::{GlobalStats, SharedStats};
 use bytes::Bytes;
 use http_body_util::Full;
+use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Request, Response, StatusCode, server::conn::http1};
 use hyper_util::rt::TokioIo;
 use log::info;
@@ -380,7 +381,10 @@ async fn handle_request(
         );
 
         // Return the metrics
-        Ok(Response::new(Full::new(Bytes::from(metrics_text))))
+        let mut response = Response::new(Full::new(Bytes::from(metrics_text)));
+        let content_type = HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8");
+        response.headers_mut().insert(CONTENT_TYPE, content_type); // Prometheus 3 needs it
+        Ok(response)
     } else {
         // Return 404 for any other path
         let mut response = Response::new(Full::new(Bytes::from("Not Found")));
