@@ -467,4 +467,39 @@ mod tests {
         assert!(archive1.exists());
         assert!(archive2.exists());
     }
+
+    #[tokio::test]
+    async fn test_rotations_in_the_same_second_keep_every_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queries.log");
+        let logger = QueryLogger::new(
+            Some(path.to_string_lossy().into_owned()),
+            false,
+            false,
+            false,
+            false,
+            1,
+            "never".to_string(),
+            10,
+            false,
+        );
+
+        let names = [
+            "one.example",
+            "two.example",
+            "three.example",
+            "four.example",
+        ];
+        for name in names {
+            let key = DNSKey::new(name.to_string(), 1, 1, false).unwrap();
+            logger.log_query(&key, "192.0.2.1:5353").await;
+        }
+
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), names.len());
+        let logs: String = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect();
+        assert!(names.iter().all(|name| logs.contains(name)));
+    }
 }
