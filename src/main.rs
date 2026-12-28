@@ -2182,6 +2182,12 @@ mod tests {
     }
 
     #[test]
+    fn test_hooks_settings_are_always_accepted() {
+        let settings = "hooks_wasm_file = 'hooks.wasm'\nhooks_wasm_wasi = true";
+        assert!(toml::from_str::<Config>(settings).is_ok());
+    }
+
+    #[test]
     fn test_failure_policy_defaults() {
         let config: Config = toml::from_str("").unwrap();
         assert_eq!(
