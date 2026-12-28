@@ -287,14 +287,20 @@ impl UpstreamClient {
 
         // First attempt
         debug!("Sending query to upstream server (first attempt): {upstream_addr}");
-        upstream_socket
-            .send_to(&query_data, upstream_addr)
-            .await
-            .map_err(|e| {
-                AttemptError::Local(format!(
-                    "Failed to send query to upstream server {upstream_addr}: {e}"
-                ))
-            })?;
+        if let Err(e) = upstream_socket.send_to(&query_data, upstream_addr).await {
+            // Let the other servers get the next queries
+            if let Some(stats) = stats
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable
+                )
+            {
+                stats.record_failure(upstream_addr).await;
+            }
+            return Err(AttemptError::Local(format!(
+                "Failed to send query to upstream server {upstream_addr}: {e}"
+            )));
+        }
         request.progress.mark_sent();
 
         // Wait for the response with the initial timeout
