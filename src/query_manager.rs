@@ -1669,22 +1669,30 @@ mod tests {
     #[test]
     fn test_negative_response_uses_soa_minimum_for_cache_expiry() {
         let manager = QueryManager::for_tests(1, 512, true);
-        let key = DNSKey::new("example.com".to_string(), 1, 1, false).unwrap();
+        let cname = b"\xc0\x0c\x00\x05\x00\x01\x00\x01\x51\x80\x00\x04\x01x\xc0\x0c"; // TTL 86400
+        let address = b"\xc0\x0c\x00\x01\x00\x01\x00\x01\x51\x80\x00\x04\xc0\x00\x02\x01"; // TTL 86400
 
-        let cached = manager
-            .prepare_cache_entry(
-                &key,
-                crate::dns_parser::NEGATIVE_RESPONSE_WITH_SOA_TTL_3600_MINIMUM_60,
-            )
-            .unwrap();
-        assert_eq!(
-            cached.expires_at.duration_since(cached.cached_at).unwrap(),
-            Duration::from_secs(60)
-        );
-        assert_eq!(
-            crate::dns_parser::extract_min_ttl(&cached.data).unwrap(),
-            Some(60)
-        );
+        for (answer, ancount, rcode, ttl) in [
+            (&b""[..], 0, crate::dns_processor::DNS_RCODE_NXDOMAIN, 60),
+            (cname, 1, crate::dns_processor::DNS_RCODE_NXDOMAIN, 60),
+            (address, 1, crate::dns_processor::DNS_RCODE_NOERROR, 3600u32),
+        ] {
+            let mut response =
+                crate::dns_parser::NEGATIVE_RESPONSE_WITH_SOA_TTL_3600_MINIMUM_60.to_vec();
+            crate::dns_parser::set_ancount(&mut response, ancount).unwrap();
+            crate::dns_parser::set_rcode(&mut response, rcode).unwrap();
+            response.splice(29..29, answer.iter().copied());
+            let soa_ttl = 29 + answer.len() + 6;
+
+            let cached = manager
+                .prepare_cache_entry(&example_key(), &response)
+                .unwrap();
+            assert_eq!(
+                cached.expires_at.duration_since(cached.cached_at).unwrap(),
+                Duration::from_secs(ttl.into())
+            );
+            assert_eq!(cached.data[soa_ttl..soa_ttl + 4], ttl.to_be_bytes());
+        }
     }
 
     #[tokio::test]
