@@ -322,4 +322,25 @@ mod tests {
         limiter.cleanup(&mut state, Instant::now());
         assert_eq!(state.clients.len(), 1);
     }
+
+    #[tokio::test]
+    async fn oldest_clients_are_forgotten() {
+        let limiter = RateLimiter::new(60, 10, 3);
+        let client = |n: u8| IpAddr::from([192, 0, 2, n]);
+        for n in [1, 2, 3, 1, 4] {
+            assert!(limiter.is_allowed(client(n)).await);
+        }
+        let mut state = limiter.state.lock().await;
+        assert_eq!(state.access_order, [client(3), client(1), client(4)]);
+
+        state
+            .clients
+            .get_mut(&client(1))
+            .unwrap()
+            .timestamps
+            .clear();
+        limiter.cleanup(&mut state, Instant::now());
+        assert_eq!(state.access_order, [client(3), client(4)]);
+        assert_eq!(state.clients.len(), 2);
+    }
 }
