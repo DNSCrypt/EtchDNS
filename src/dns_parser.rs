@@ -2565,6 +2565,19 @@ mod tests {
     }
 
     #[test]
+    fn test_truncated_response_keeps_its_opt_record() {
+        let mut response = EXAMPLE_COM_ANSWER.to_vec();
+        add_edns_client_subnet(&mut response, "192.0.2.1", 24, 56, 1232).unwrap();
+        let mut question_and_opt = EXAMPLE_COM_QUERY.to_vec();
+        add_edns_section(&mut question_and_opt, 1232).unwrap();
+
+        for (max_size, expected) in [(40, &question_and_opt[..]), (39, EXAMPLE_COM_QUERY)] {
+            let truncated = truncate_dns_packet(&response, Some(max_size), false).unwrap();
+            assert_eq!(truncated[4..], expected[4..]);
+        }
+    }
+
+    #[test]
     fn test_recover_question_from_response() {
         // Create a truncated response
         let query = create_test_query();
