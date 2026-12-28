@@ -148,6 +148,8 @@ struct QueryTask {
     task_handle: JoinHandle<()>,
     /// The sender for broadcasting the response to all interested clients
     response_sender: broadcast::Sender<DnsResponse>,
+    /// The query, to answer the clients if we abort the task
+    query_data: Vec<u8>,
 }
 
 /// In-flight query information
@@ -686,11 +688,12 @@ impl QueryManager {
 
         // Clone necessery values for the task
         let self_clone = self.clone();
+        let task_query_data = query_data.clone();
 
         // Create the task
         let task_handle = tokio::spawn(async move {
             let completion = self_clone
-                .resolve(&key, query_data, &candidates, &resolver)
+                .resolve(&key, task_query_data, &candidates, &resolver)
                 .await;
             self_clone
                 .finish_query(&key, &response_sender_clone, completion)
@@ -701,6 +704,7 @@ impl QueryManager {
         let task = QueryTask {
             task_handle,
             response_sender,
+            query_data,
         };
 
         (task, receiver)
@@ -951,15 +955,7 @@ impl QueryManager {
                     // Get the task from the map and remove it
                     match in_flight_queries.remove(&oldest_key) {
                         Some(inflight_query) => {
-                            // Abort the task
-                            inflight_query.task.task_handle.abort();
-
-                            // Create an empty response with error message
-                            let error_msg = "Query aborted due to maximum in-flight queries limit";
-                            let empty_response = DnsResponse::failed(error_msg.to_string());
-
-                            // Ignore errors when sending - this can happen if all receivers have been dropped
-                            let _ = inflight_query.task.response_sender.send(empty_response);
+                            self.abort_query(&oldest_key, inflight_query.task);
 
                             log::info!("Aborted and removed oldest in-flight query");
                         }
@@ -992,6 +988,16 @@ impl QueryManager {
         }
     }
 
+    /// Stops a query to make room for a new one, and answers the clients waiting for it
+    fn abort_query(&self, key: &DNSKey, task: QueryTask) {
+        task.task_handle.abort();
+
+        let response = self
+            .serve_stale(key, "too many in-flight queries")
+            .unwrap_or_else(|| self.servfail(&task.query_data, None));
+        let _ = task.response_sender.send(response); // The clients may be gone
+    }
+
     /// Removes a random query from the in-flight queries map when map/slab are out of sync
     async fn remove_random_query(
         &self,
@@ -1003,14 +1009,7 @@ impl QueryManager {
         if let Some(random_key) = random_key_opt {
             // Get and remove the task
             if let Some(inflight_query) = in_flight_queries.remove(&random_key) {
-                // Abort the task
-                inflight_query.task.task_handle.abort();
-
-                // Create an empty response with error message
-                let error_msg = "Query aborted due to maximum in-flight queries limit";
-                let empty_response = DnsResponse::failed(error_msg.to_string());
-
-                let _ = inflight_query.task.response_sender.send(empty_response);
+                self.abort_query(&random_key, inflight_query.task);
 
                 log::warn!("Aborted and removed a random query due to map/slab inconsistency");
             }
@@ -2290,6 +2289,7 @@ mod tests {
             let task = QueryTask {
                 task_handle: replacement_task,
                 response_sender: replacement_sender.clone(),
+                query_data: EXAMPLE_COM_QUERY.to_vec(),
             };
             in_flight_queries.insert(key.clone(), InflightQuery { task, slab_id });
         }
