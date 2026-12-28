@@ -192,4 +192,25 @@ mod tests {
         assert_eq!(subnet.source_prefix_length, 25);
         assert_eq!(subnet.address, vec![192, 0, 2, 128]);
     }
+
+    #[test]
+    fn client_can_share_less_of_its_address() {
+        for (client_prefix, client_ip, expected) in [
+            (0, "2001:db8::1", (2, 0, vec![])),
+            (16, "192.0.2.129", (1, 16, vec![192, 0])),
+            (32, "192.0.2.129", (1, 24, vec![192, 0, 2])),
+        ] {
+            let mut query = query();
+            dns_parser::add_edns_client_subnet(&mut query, "0.0.0.0", client_prefix, 56, 1232)
+                .unwrap();
+            let mut key = DNSKey::from_packet(&query).unwrap();
+            key.set_client_subnet(client_ip, 24, 56);
+
+            let subnet = key.client_subnet.unwrap();
+            assert_eq!(
+                (subnet.family, subnet.source_prefix_length, subnet.address),
+                expected
+            );
+        }
+    }
 }
