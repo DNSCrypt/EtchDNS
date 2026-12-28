@@ -2252,7 +2252,7 @@ mod tests {
             };
             let key = DNSKey::from_packet(&query).unwrap();
             let mut receiver = query_manager
-                .submit_query_with_client(key, query, resolver, "192.0.2.129:5353")
+                .submit_query_with_client(key, query, resolver, "[::ffff:192.0.2.129]:5353")
                 .await
                 .unwrap();
             receiver.recv().await.unwrap();
